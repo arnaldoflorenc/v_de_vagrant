@@ -1,3 +1,5 @@
+SET NAMES utf8mb4;
+
 CREATE DATABASE IF NOT EXISTS vagrantdb;
 
 USE vagrantdb;
@@ -10,9 +12,6 @@ CREATE TABLE IF NOT EXISTS usuarios (
     tipo ENUM('cliente', 'cozinha', 'admin') NOT NULL DEFAULT 'cliente'
 );
 
-ALTER TABLE usuarios
-    MODIFY COLUMN tipo ENUM('cliente', 'cozinha', 'admin') NOT NULL DEFAULT 'cliente';
-
 CREATE TABLE IF NOT EXISTS pedidos (
     id INT AUTO_INCREMENT PRIMARY KEY,
     usuario_id INT NOT NULL,
@@ -22,7 +21,3 @@ CREATE TABLE IF NOT EXISTS pedidos (
     value ENUM('pendente', 'em produção', 'finalizado') NOT NULL DEFAULT 'pendente',
     FOREIGN KEY (usuario_id) REFERENCES usuarios(id)
 );
-
-CREATE USER IF NOT EXISTS 'app'@'10.1.2.10' IDENTIFIED BY 'senha'; 
-GRANT ALL PRIVILEGES ON vagrantdb.* TO 'app'@'10.1.2.10'; 
-FLUSH PRIVILEGES;
