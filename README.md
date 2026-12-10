@@ -85,6 +85,8 @@ Use essas credenciais para acessar a visão de cozinha (`tipo = 'cozinha'`), que
 ├── db/
 │   └── schema.sql       # Schema do banco de dados
 ├── k8s/                 # Manifests do Minikube/Kubernetes
+├── .github/workflows/   # Pipeline de CI (GitHub Actions)
+├── e2e/                 # Testes E2E (Playwright)
 ├── backend/
 │   ├── src/
 │   │   ├── server.js            # Ponto de entrada da API Express
@@ -122,7 +124,7 @@ O script também cria um usuário MySQL, usado pelo backend para se conectar ao 
 
 ## Testes
 
-O backend tem 7 testes unitários e 3 testes de integração. Os testes de integração usam a API Express e um MySQL real. Nenhum deles exige que o Minikube esteja iniciado.
+O projeto tem 7 testes unitários e 3 testes de integração no backend, além de 3 testes E2E em `e2e/`. Os testes de integração usam a API Express e um MySQL real. Os testes unitários e de integração não exigem que o Minikube esteja iniciado; os E2E rodam contra a aplicação no Minikube.
 
 ### Testes unitários
 
@@ -175,3 +177,34 @@ Para executar as duas categorias:
 npm test
 npm run test:integration
 ```
+
+### Testes E2E
+
+Os testes E2E usam [Playwright](https://playwright.dev/) e ficam em `e2e/tests/app.spec.js`. Eles acessam a aplicação pelo Ingress (`http://pedidos.local`) e cobrem:
+
+- cadastro, login e criação de pedido por um cliente;
+- atualização do status do pedido pela cozinha, com o cliente enxergando a mudança;
+- balanceamento das requisições entre os 3 Pods do frontend (header `X-Served-By`, definido em `frontend/nginx.conf.template`).
+
+Antes de executar, deixe o Minikube rodando com a aplicação implantada e `pedidos.local` configurado no arquivo `hosts` (veja "Inicialização no Minikube"). Com o driver Docker no Windows ou macOS, aponte `pedidos.local` para `127.0.0.1` e mantenha `minikube tunnel` em execução.
+
+```bash
+cd e2e
+npm ci
+npx playwright install chromium
+npm run test:e2e
+```
+
+Para usar outro endereço, defina `E2E_BASE_URL`, por exemplo `E2E_BASE_URL=http://127.0.0.1 npm run test:e2e`.
+
+## Integração contínua (GitHub Actions)
+
+O workflow `.github/workflows/ci.yml` roda a cada `push` e `pull_request` na branch `main`, no runner `ubuntu-latest` do GitHub, com três jobs:
+
+| Job | O que executa |
+|---|---|
+| `unit` | `npm test` no backend (7 testes unitários) |
+| `integration` | `npm run test:integration` no backend, com MySQL 8 como service container (3 testes) |
+| `e2e` | Sobe o Minikube com Ingress NGINX, builda as imagens, aplica `k8s/`, confirma os 3 Pods do frontend e roda os testes Playwright (3 testes) |
+
+Se o job `e2e` falhar, o relatório do Playwright fica disponível como artefato (`playwright-report`) e os logs do backend são impressos no próprio job. Não há deployment automatizado.
