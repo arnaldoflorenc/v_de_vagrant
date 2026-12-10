@@ -1,0 +1,42 @@
+# Template processado pelo entrypoint da imagem oficial do NGINX (envsubst):
+# somente ${BACKEND_HOST} e ${BACKEND_PORT} são substituídos; $hostname, $uri etc. permanecem.
+server {
+    listen 80;
+    server_name _;
+
+    root /usr/share/nginx/html;
+    index index.html;
+
+    # Identifica qual pod respondeu ($hostname = nome do pod).
+    add_header X-Served-By $hostname always;
+
+    # Health check para liveness/readiness probes
+    location = /healthz {
+        access_log off;
+        default_type text/plain;
+        return 200 "ok\n";
+    }
+
+    # API de autenticação -> backend
+    location /api/ {
+        proxy_pass http://${BACKEND_HOST}:${BACKEND_PORT};
+        proxy_set_header Host $host;
+        proxy_set_header X-Real-IP $remote_addr;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto $scheme;
+    }
+
+    # API de pedidos -> backend
+    location /cozinha/ {
+        proxy_pass http://${BACKEND_HOST}:${BACKEND_PORT};
+        proxy_set_header Host $host;
+        proxy_set_header X-Real-IP $remote_addr;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto $scheme;
+    }
+
+    # Arquivos estáticos do React (com fallback para index.html)
+    location / {
+        try_files $uri $uri/ /index.html;
+    }
+}
