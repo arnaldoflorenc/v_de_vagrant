@@ -1,0 +1,67 @@
+name: CI
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  unit:
+    runs-on: ubuntu-latest
+    defaults: { run: { working-directory: backend } }
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with: { node-version: 22, cache: npm, cache-dependency-path: backend/package-lock.json }
+      - run: npm ci
+      - run: npm test
+
+  integration:
+    runs-on: ubuntu-latest
+    services:
+      mysql:
+        image: mysql:8.0
+        env: { MYSQL_ROOT_PASSWORD: root }
+        ports: ["3306:3306"]
+        options: >-
+          --health-cmd="mysqladmin ping -h 127.0.0.1 -proot"
+          --health-interval=5s --health-timeout=5s --health-retries=20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with: { node-version: 22, cache: npm, cache-dependency-path: backend/package-lock.json }
+      - run: mysql -h 127.0.0.1 -u root -proot < backend/tests/integration/schema.sql
+      - run: cp backend/.env.test.example backend/.env.test
+      - run: npm ci && npm run test:integration
+        working-directory: backend
+
+  e2e:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: medyagh/setup-minikube@latest
+        with: { driver: docker }
+      - run: minikube addons enable ingress
+      - run: |
+          minikube image build -t pedidos-backend:v1 ./backend
+          minikube image build -t pedidos-frontend:v1 ./frontend
+      - name: Aguarda o controller do Ingress
+        run: kubectl wait -n ingress-nginx --for=condition=ready pod -l app.kubernetes.io/component=controller --timeout=180s
+      - name: Deploy
+        run: |
+          kubectl apply -f k8s/namespace.yaml
+          kubectl apply -f k8s/
+          kubectl wait --for=condition=available deployment --all -n pedidos --timeout=300s
+          test "$(kubectl get deploy frontend -n pedidos -o jsonpath='{.status.readyReplicas}')" = "3"
+      - run: echo "$(minikube ip) pedidos.local" | sudo tee -a /etc/hosts
+      - uses: actions/setup-node@v4
+        with: { node-version: 22 }
+      - run: npm ci && npx playwright install --with-deps chromium && npx playwright test
+        working-directory: e2e
+      - if: failure()
+        run: |
+          kubectl get pods,ingress -n pedidos
+          kubectl logs -n pedidos deploy/backend --tail=100
+      - if: always()
+        uses: actions/upload-artifact@v4
+        with: { name: playwright-report, path: e2e/playwright-report }
