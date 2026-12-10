@@ -1,52 +1,72 @@
-# V de Vagrant
+# Sistema de pedidos — Projeto 3 (Minikube)
 
-Sistema de pedidos (tipo comanda de cozinha) provisionado automaticamente com **Vagrant** e **VirtualBox**, simulando uma arquitetura de três camadas em máquinas virtuais separadas:
+Sistema de pedidos (tipo comanda de cozinha) executado em containers no **Minikube**:
 
-- **Frontend** — React + Vite
-- **Backend** — Node.js + Express (API REST)
-- **Banco de dados** — MySQL
+- **Frontend** — React servido por NGINX, com 3 réplicas
+- **Backend** — Node.js + Express (API REST), com 1 réplica
+- **Banco de dados** — MySQL, com 1 réplica e volume persistente
+- **Entrada** — Ingress NGINX
 
 Clientes se cadastram/logam, criam pedidos e acompanham o status (`pendente` → `em produção` → `finalizado`); um usuário do tipo `cozinha` visualiza e atualiza todos os pedidos.
 
 ## Arquitetura
 
-O `Vagrantfile` sobe três VMs independentes conectadas por duas redes privadas:
-
-| VM | Hostname | IP(s) | Porta exposta no host | Função |
-|---|---|---|---|---|
-| `frontend` | frontend | `10.1.1.10` (rede `front_back`) | `5173` | Serve a aplicação React (Vite dev server) |
-| `backend` | backend | `10.1.1.2` (`front_back`) e `10.1.2.10` (`back_db`) | `3000` | API Express, faz ponte entre frontend e banco |
-| `db` | db | `10.1.2.2` (rede `back_db`) | — (apenas interno) | MySQL, acessível apenas pelo backend |
-
-Cada VM, ao ser provisionada, clona este repositório via `git sparse-checkout` (somente a pasta correspondente), instala as dependências e registra um serviço `systemd` (`frontend.service` / `backend.service`) para manter o processo em execução com reinício automático.
+Os manifests em `k8s/` criam os Deployments, Services, volume persistente e Ingress no namespace `pedidos`. O Service do frontend distribui as requisições entre os três Pods.
 
 ## Pré-requisitos
 
-- [Vagrant](https://www.vagrantup.com/) instalado
-- [VirtualBox](https://www.virtualbox.org/) instalado
-- Acesso à internet na primeira subida (as VMs clonam o repositório do GitHub e instalam pacotes via `apt`/`npm`)
+- Docker instalado e em execução
+- [Minikube](https://minikube.sigs.k8s.io/docs/start/) e `kubectl` instalados
+- Node.js e npm para executar os testes localmente
+- MySQL 8 em execução para executar os testes de integração localmente
+- Acesso à internet para baixar as imagens base na primeira execução
 
-## Como subir o ambiente
+## Inicialização no Minikube
 
-1. Configure as variáveis de ambiente do backend (usadas para popular o `.env` da VM `backend`):
+Na raiz do repositório, inicie o cluster usando o driver Docker e habilite o controlador NGINX do Ingress:
 
-   ```bash
-   cp .env.example .env
-   ```
+```bash
+minikube start --driver=docker
+minikube addons enable ingress
+```
 
-   Preencha `.env` com os valores reais. Para bater com a configuração padrão do banco (`db/schema.sql`)
+Construa as imagens dentro do ambiente do Minikube. As tags precisam corresponder às imagens declaradas nos Deployments:
 
-2. Suba as três VMs:
+```bash
+minikube image build -t pedidos-backend:v1 ./backend
+minikube image build -t pedidos-frontend:v1 ./frontend
+```
 
-   ```bash
-   vagrant up
-   ```
+Crie primeiro o namespace e, depois, aplique os outros manifests:
 
-3. Acesse a aplicação:
-   - Frontend: [http://localhost:5173](http://localhost:5173)
-   - API do backend: [http://localhost:<port>](http://localhost:<port>)
+```bash
+kubectl apply -f k8s/namespace.yaml
+kubectl apply -f k8s/
+```
 
-> Em Macs com chip Apple Silicon (ARM), o `Vagrantfile` já detecta a arquitetura e usa a box `bento/ubuntu-22.04` automaticamente; em outras arquiteturas usa `ubuntu/focal64`.
+Espere os Deployments ficarem disponíveis e confira os Pods e o Ingress:
+
+```bash
+kubectl wait --for=condition=available deployment --all -n pedidos --timeout=180s
+kubectl get pods -n pedidos
+kubectl get ingress -n pedidos
+```
+
+Para acessar a aplicação pelo Ingress, obtenha o IP do Minikube:
+
+```bash
+minikube ip
+```
+
+Na máquina host, associe esse IP ao hostname `pedidos.local` no arquivo `hosts` do sistema (no Linux e macOS, `/etc/hosts`; no Windows, `C:\Windows\System32\drivers\etc\hosts`). Depois, abra [http://pedidos.local](http://pedidos.local).
+
+Para parar o cluster sem remover os dados:
+
+```bash
+minikube stop
+```
+
+As credenciais definidas em `k8s/database-secret.yaml` são apenas para desenvolvimento local. Não use senhas reais nesse arquivo nem publique credenciais de produção no repositório.
 
 ## Usuário padrão
 
@@ -61,10 +81,10 @@ Use essas credenciais para acessar a visão de cozinha (`tipo = 'cozinha'`), que
 
 ```
 .
-├── Vagrantfile          # Provisionamento das 3 VMs (frontend, backend, db)
-├── .env.example         # Modelo de variáveis de ambiente do backend
+├── docker-compose.yml   # Ambiente local opcional com Docker Compose
 ├── db/
-│   └── schema.sql       # Criação do banco, tabelas e usuário de acesso do backend
+│   └── schema.sql       # Schema do banco de dados
+├── k8s/                 # Manifests do Minikube/Kubernetes
 ├── backend/
 │   ├── src/
 │   │   ├── server.js            # Ponto de entrada da API Express
@@ -99,3 +119,59 @@ O schema (`db/schema.sql`) cria o banco com duas tabelas:
 - **`pedidos`**: `id`, `usuario_id` (FK para `usuarios`), `data_pedido`, `hora_pedido`, `content`, `value` (status do pedido)
 
 O script também cria um usuário MySQL, usado pelo backend para se conectar ao banco a partir da rede.
+
+## Testes
+
+O backend tem 7 testes unitários e 3 testes de integração. Os testes de integração usam a API Express e um MySQL real. Nenhum deles exige que o Minikube esteja iniciado.
+
+### Testes unitários
+
+Os testes unitários simulam o acesso ao banco e podem ser executados sem MySQL:
+
+```bash
+cd backend
+npm ci
+npm test
+```
+
+### Testes de integração
+
+Inicie o serviço MySQL local antes de preparar o banco. Em Linux com systemd:
+
+```bash
+sudo systemctl start mysql
+```
+
+Em macOS com Homebrew:
+
+```bash
+brew services start mysql
+```
+
+No Windows, inicie o serviço MySQL pelo aplicativo **Serviços**. Confirme que o servidor está acessível na máquina e na porta configurada em `backend/.env.test.example` (por padrão, `127.0.0.1:3306`).
+
+Na raiz do repositório, crie um banco exclusivo para testes, suas tabelas e o usuário de integração. O comando pede a senha da conta administrativa do MySQL:
+
+```bash
+mysql -u root -p < backend/tests/integration/schema.sql
+cp backend/.env.test.example backend/.env.test
+```
+
+O schema cria o banco `pedidos_test` e o usuário `integration_user`. O arquivo `backend/.env.test` contém os dados de conexão e é ignorado pelo Git. Se o servidor estiver em outro host ou porta, ajuste `DB_HOST` e `DB_PORT` nesse arquivo.
+
+**Use somente um banco descartável de testes.** A configuração é protegida por uma verificação que exige que o nome do banco termine em `_test`. Durante a execução, os testes inserem usuários e pedidos; ao final, removem os registros criados.
+
+Instale as dependências do backend e execute os testes:
+
+```bash
+cd backend
+npm ci
+npm run test:integration
+```
+
+Para executar as duas categorias:
+
+```bash
+npm test
+npm run test:integration
+```

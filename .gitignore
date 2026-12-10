@@ -1,4 +1,5 @@
 .vagrant/
 .env
+backend/.env.test
 node_modules/
 **/node_modules/
