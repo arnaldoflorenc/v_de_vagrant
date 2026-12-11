@@ -100,20 +100,22 @@ jobs:
       # Habilita o Ingress Controller baseado em NGINX, que o addon instala no namespace
       # ingress-nginx. É ele que recebe o tráfego em pedidos.local e o encaminha aos Services.
       - run: minikube addons enable ingress
-      # Constrói as imagens DENTRO do Docker do nó do Minikube, para o cluster enxergá-las sem
-      # precisar de registry. As tags (v1) precisam ser iguais às dos Deployments em k8s/; com
-      # imagePullPolicy IfNotPresent, o cluster usa a imagem local em vez de tentar baixá-la.
-      - name: Build das imagens no Docker do Minikube
+      # Constrói as imagens no Docker do runner e as carrega no Minikube, para o cluster
+      # enxergá-las sem precisar de registry. Não dá para usar "minikube docker-env" aqui: o
+      # Minikube pode subir com runtime containerd (e não Docker), e aí o docker-env não funciona.
+      # "minikube image load" funciona com qualquer runtime. As tags (v1) precisam ser iguais às
+      # dos Deployments em k8s/; com imagePullPolicy IfNotPresent, o cluster usa a imagem local
+      # em vez de tentar baixá-la.
+      - name: Build das imagens e carga no Minikube
         run: |
-          # "minikube docker-env" aponta o comando "docker" deste step para o daemon do Minikube
-          # (e não para o do runner). Assim o "docker build" grava as imagens direto no nó.
-          eval "$(minikube docker-env)"
           docker build -t pedidos-backend:v1 ./backend
           docker build -t pedidos-frontend:v1 ./frontend
-          # Falha aqui, com mensagem clara, se alguma imagem não estiver no nó, em vez de o
+          minikube image load pedidos-backend:v1
+          minikube image load pedidos-frontend:v1
+          # Falha aqui, com mensagem clara, se alguma imagem não chegou ao nó, em vez de o
           # problema só aparecer depois como ImagePullBackOff nos Pods.
-          docker image inspect pedidos-backend:v1 pedidos-frontend:v1 > /dev/null
-          docker images | grep pedidos
+          minikube image ls | grep pedidos-backend
+          minikube image ls | grep pedidos-frontend
       # O addon sobe o controller de forma assíncrona. Aplicar o Ingress antes de ele ficar
       # pronto falha, porque o webhook de validação ainda não responde. Por isso esperamos o
       # Pod do controller ficar Ready (até 180 s).
