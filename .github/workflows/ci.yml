@@ -94,18 +94,20 @@ jobs:
       - uses: actions/checkout@v4
       # Instala e inicia o Minikube (e o kubectl) no runner. Com driver docker, o "nó" do cluster
       # é um container Docker (o ubuntu-latest já traz o Docker), atendendo ao requisito de usar
-      # containers em vez de VMs.
+      # containers em vez de VMs. O container-runtime é fixado em docker (o mesmo do README):
+      # sem isso, o Minikube escolhe sozinho e já subiu com containerd, o que mudava onde o
+      # cluster procura as imagens e causava ImagePullBackOff.
       - uses: medyagh/setup-minikube@latest
-        with: { driver: docker }
+        with: { driver: docker, container-runtime: docker }
       # Habilita o Ingress Controller baseado em NGINX, que o addon instala no namespace
       # ingress-nginx. É ele que recebe o tráfego em pedidos.local e o encaminha aos Services.
       - run: minikube addons enable ingress
       # Constrói as imagens no Docker do runner e as carrega no Minikube, para o cluster
-      # enxergá-las sem precisar de registry. Não dá para usar "minikube docker-env" aqui: o
-      # Minikube pode subir com runtime containerd (e não Docker), e aí o docker-env não funciona.
-      # "minikube image load" funciona com qualquer runtime. As tags (v1) precisam ser iguais às
-      # dos Deployments em k8s/; com imagePullPolicy IfNotPresent, o cluster usa a imagem local
-      # em vez de tentar baixá-la.
+      # enxergá-las sem precisar de registry. Não se usa "minikube docker-env" porque o build
+      # precisa do buildkit, que falhou dentro do nó. "minikube image load" copia a imagem já
+      # pronta do runner para o nó. As tags (v1) precisam ser iguais às dos Deployments em
+      # k8s/; com imagePullPolicy IfNotPresent, o cluster usa a imagem local em vez de tentar
+      # baixá-la.
       - name: Build das imagens e carga no Minikube
         run: |
           docker build -t pedidos-backend:v1 ./backend
