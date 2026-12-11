@@ -1,67 +1,162 @@
+# Pipeline de CI do Projeto 3.
+#
+# Objetivo: a cada commit ou merge na main, executar TODOS os testes no runner hospedado pelo
+# GitHub (ubuntu-latest). Não há deployment automatizado; o pipeline só valida o código.
+#
+# Os três jobs abaixo são independentes e rodam em paralelo, cada um em uma VM nova e limpa:
+#   - unit        -> 7 testes unitários     (Jest, com o banco simulado)
+#   - integration -> 3 testes de integração (Jest + Supertest, com um MySQL real em container)
+#   - e2e         -> 3 testes E2E           (Playwright, contra a aplicação em um Minikube real)
+# Se qualquer job falhar, o workflow (e o pull request) fica vermelho.
 name: CI
 on:
+  # Gatilhos: todo push na main (inclui o commit de merge de um pull request) e todo pull
+  # request que tenha a main como destino (os testes rodam antes do merge, dentro do PR).
   push:
     branches: [main]
   pull_request:
     branches: [main]
 
 jobs:
+  # ---------------------------------------------------------------------------
+  # Job 1 - testes unitários
+  # ---------------------------------------------------------------------------
+  # Testam os controllers (authController e pedidoController) isolados do resto: o módulo de
+  # banco é substituído por um mock (jest.mock), então este job não precisa de MySQL, só de Node.
   unit:
     runs-on: ubuntu-latest
+    # Todos os "run:" deste job executam dentro de backend/, onde ficam o package.json e os testes.
     defaults: { run: { working-directory: backend } }
     steps:
+      # Baixa o código do repositório para o runner.
       - uses: actions/checkout@v4
+      # Instala o Node 22 (mesma versão usada nos Dockerfiles) e guarda em cache as dependências
+      # npm, usando o package-lock.json como chave: se ele não mudar, o npm ci fica bem mais rápido.
       - uses: actions/setup-node@v4
         with: { node-version: 22, cache: npm, cache-dependency-path: backend/package-lock.json }
+      # npm ci faz uma instalação limpa e reprodutível: usa exatamente as versões do
+      # package-lock.json e falha se ele e o package.json estiverem fora de sincronia.
       - run: npm ci
+      # Executa "jest --runInBand tests/controllers": os 7 testes unitários, um após o outro.
       - run: npm test
 
+  # ---------------------------------------------------------------------------
+  # Job 2 - testes de integração
+  # ---------------------------------------------------------------------------
+  # Testam a API Express de ponta a ponta (rotas + controllers + SQL) com um MySQL REAL.
+  # O Supertest chama o app Express em memória, sem abrir porta de rede.
   integration:
     runs-on: ubuntu-latest
+    # "services" sobe containers auxiliares antes dos steps. Aqui é um MySQL 8 descartável,
+    # criado do zero a cada execução e destruído quando o job termina.
     services:
       mysql:
         image: mysql:8.0
+        # Senha do usuário root, usada apenas para criar o banco e o usuário de teste mais abaixo.
         env: { MYSQL_ROOT_PASSWORD: root }
+        # Publica a porta 3306 do container na 3306 do runner (127.0.0.1:3306), que é o
+        # DB_HOST/DB_PORT definido em backend/.env.test.example.
         ports: ["3306:3306"]
+        # Health check: o GitHub só começa os steps quando o container está "healthy", isto é,
+        # quando o mysqladmin ping responde. Sem isso, o step que importa o schema poderia rodar
+        # antes de o servidor aceitar conexões. Testa a cada 5 s, com até 20 tentativas (~100 s).
         options: >-
           --health-cmd="mysqladmin ping -h 127.0.0.1 -proot"
           --health-interval=5s --health-timeout=5s --health-retries=20
     steps:
       - uses: actions/checkout@v4
+      # Node 22 com cache das dependências do backend (mesma configuração do job unit).
       - uses: actions/setup-node@v4
         with: { node-version: 22, cache: npm, cache-dependency-path: backend/package-lock.json }
+      # Cria o banco pedidos_test, o usuário integration_user e as tabelas, a partir do schema do
+      # projeto. O nome do banco termina em _test porque os testes se recusam a rodar contra
+      # qualquer outro (proteção para nunca apagar dados reais). O cliente "mysql" já vem
+      # instalado no ubuntu-latest.
       - run: mysql -h 127.0.0.1 -u root -proot < backend/tests/integration/schema.sql
+      # O .env.test fica fora do Git (tem credenciais), então é recriado aqui a partir do exemplo
+      # versionado. Ele aponta para 127.0.0.1:3306 com integration_user e o banco pedidos_test, e
+      # é carregado por api.integration.test.js com o dotenv.
       - run: cp backend/.env.test.example backend/.env.test
+      # Instala as dependências e executa "jest --runInBand tests/integration": os 3 testes de
+      # integração. O --runInBand roda um por vez, evitando concorrência no mesmo banco.
       - run: npm ci && npm run test:integration
         working-directory: backend
 
+  # ---------------------------------------------------------------------------
+  # Job 3 - testes E2E no Minikube
+  # ---------------------------------------------------------------------------
+  # Reproduz o ambiente do projeto: um cluster Kubernetes (Minikube) com Ingress NGINX, 3 Pods
+  # de frontend, 1 de backend e 1 de MySQL (manifests em k8s/). Em seguida roda o Playwright
+  # contra ele, acessando http://pedidos.local como um usuário real.
   e2e:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+      # Instala e inicia o Minikube (e o kubectl) no runner. Com driver docker, o "nó" do cluster
+      # é um container Docker (o ubuntu-latest já traz o Docker), atendendo ao requisito de usar
+      # containers em vez de VMs.
       - uses: medyagh/setup-minikube@latest
         with: { driver: docker }
+      # Habilita o Ingress Controller baseado em NGINX, que o addon instala no namespace
+      # ingress-nginx. É ele que recebe o tráfego em pedidos.local e o encaminha aos Services.
       - run: minikube addons enable ingress
-      - run: |
-          minikube image build -t pedidos-backend:v1 ./backend
-          minikube image build -t pedidos-frontend:v1 ./frontend
+      # Constrói as imagens DENTRO do Docker do nó do Minikube, para o cluster enxergá-las sem
+      # precisar de registry. As tags (v1) precisam ser iguais às dos Deployments em k8s/; com
+      # imagePullPolicy IfNotPresent, o cluster usa a imagem local em vez de tentar baixá-la.
+      - name: Build das imagens no Docker do Minikube
+        run: |
+          # "minikube docker-env" aponta o comando "docker" deste step para o daemon do Minikube
+          # (e não para o do runner). Assim o "docker build" grava as imagens direto no nó.
+          eval "$(minikube docker-env)"
+          docker build -t pedidos-backend:v1 ./backend
+          docker build -t pedidos-frontend:v1 ./frontend
+          # Falha aqui, com mensagem clara, se alguma imagem não estiver no nó, em vez de o
+          # problema só aparecer depois como ImagePullBackOff nos Pods.
+          docker image inspect pedidos-backend:v1 pedidos-frontend:v1 > /dev/null
+          docker images | grep pedidos
+      # O addon sobe o controller de forma assíncrona. Aplicar o Ingress antes de ele ficar
+      # pronto falha, porque o webhook de validação ainda não responde. Por isso esperamos o
+      # Pod do controller ficar Ready (até 180 s).
       - name: Aguarda o controller do Ingress
         run: kubectl wait -n ingress-nginx --for=condition=ready pod -l app.kubernetes.io/component=controller --timeout=180s
       - name: Deploy
         run: |
+          # O namespace vai primeiro, porque todos os outros manifests dependem dele.
           kubectl apply -f k8s/namespace.yaml
+          # Aplica o restante de k8s/: Deployments, Services, PVC, ConfigMap (schema SQL),
+          # Secret e Ingress.
           kubectl apply -f k8s/
+          # Espera todos os Deployments ficarem Available (até 300 s). Isso respeita as
+          # readinessProbes: o backend só fica pronto quando consegue falar com o MySQL.
           kubectl wait --for=condition=available deployment --all -n pedidos --timeout=300s
+          # Garante o requisito do projeto: exatamente 3 réplicas do frontend prontas. Se o
+          # número for outro, o "test" retorna erro e o job falha aqui, antes dos testes E2E.
           test "$(kubectl get deploy frontend -n pedidos -o jsonpath='{.status.readyReplicas}')" = "3"
+      # Faz pedidos.local (o host configurado em k8s/ingress.yaml) apontar para o IP do Minikube.
+      # É o mesmo que o README manda fazer no arquivo hosts. No Linux com driver docker, esse IP
+      # é acessível direto pelo runner, sem precisar do "minikube tunnel". O sudo é necessário
+      # para gravar em /etc/hosts.
       - run: echo "$(minikube ip) pedidos.local" | sudo tee -a /etc/hosts
+      # Node 22 para executar o Playwright.
       - uses: actions/setup-node@v4
         with: { node-version: 22 }
+      # npm ci instala as dependências do e2e; "playwright install --with-deps chromium" baixa o
+      # navegador e as bibliotecas de sistema que ele precisa; "playwright test" roda os 3
+      # testes E2E de e2e/tests.
       - run: npm ci && npx playwright install --with-deps chromium && npx playwright test
         working-directory: e2e
+      # Diagnóstico: só roda se algum step anterior falhou. Mostra o estado dos Pods e do Ingress,
+      # os eventos do namespace (que trazem o motivo exato de erros como ImagePullBackOff), as
+      # imagens presentes no nó e as últimas 100 linhas de log do backend.
       - if: failure()
         run: |
           kubectl get pods,ingress -n pedidos
+          kubectl get events -n pedidos --sort-by=.lastTimestamp | tail -n 30
+          minikube image ls
           kubectl logs -n pedidos deploy/backend --tail=100
+      # always(): publica o relatório HTML do Playwright como artefato (aba Actions > Artifacts)
+      # tanto em caso de sucesso quanto de falha. Se o job falhar antes de os testes rodarem, o
+      # relatório não existe e este step apenas avisa, sem esconder o erro original.
       - if: always()
         uses: actions/upload-artifact@v4
         with: { name: playwright-report, path: e2e/playwright-report }
